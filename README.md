@@ -1,6 +1,6 @@
 # arabar
 
-Menubar-приложение для macOS, показывает % оставшегося лимита Claude и ChatGPT, а также лимиты аккаунтов Gemini Code Assist, Kimi Code и GLM Coding Plan прямо в статусной строке. Источники: CLI JSONL, cookies браузера (opt-in), Admin API key (opt-in), account quota API (opt-in).
+Menubar-приложение для macOS, показывает % оставшегося лимита Anthropic (Claude) и OpenAI (ChatGPT / Codex), а также лимиты аккаунтов Google (Antigravity / Gemini CLI), Moonshot (Kimi Code) и Z.ai (GLM Coding Plan) прямо в статусной строке. Источники: CLI JSONL, cookies браузера (opt-in), Admin API key (opt-in), account quota API (opt-in).
 
 ## Требования
 
@@ -37,8 +37,8 @@ open /Applications/arabar.app
 | Источник | Что даёт | Как включить |
 | --- | --- | --- |
 | **Local JSONL** | Реальные токены и стоимость из Claude Code / Codex CLI / Pi (процент — только если есть cookies) | Работает автоматически (`~/.claude/projects/`, `~/.codex/sessions/`, `~/.pi/agent/sessions/`) |
-| **Browser cookies** | Авторитетный процент оставшегося лимита из claude.ai / chatgpt.com | Opt-in в Settings → Providers → Claude Code / ChatGPT → "Use browser session cookies" |
-| **Admin API key** | API-tier usage (pay-as-you-go, отдельный счёт) | Opt-in в Settings → Providers → Claude Code / ChatGPT → поле "Admin API key" |
+| **Browser cookies** | Авторитетный процент оставшегося лимита из claude.ai / chatgpt.com | Opt-in в Settings → Providers → Anthropic / OpenAI → "Use browser session cookies" |
+| **Admin API key** | API-tier usage (pay-as-you-go, отдельный счёт) | Opt-in в Settings → Providers → Anthropic / OpenAI → поле "Admin API key" |
 
 Subscription-источники **объединяются**: cookies дают авторитетный процент и время сброса, JSONL — реальные токены и стоимость. Для Pi учитываются usage-записи OpenAI и Anthropic, включая точную стоимость, сохранённую в сессии. Если cookies недоступны — показывается только то, что есть из JSONL, а процент превращается в `ukwn`. Авторитетные snapshots имеют freshness TTL: fresh ≤2 минуты, stale 2–30 минут, expired >30 минут или после `resetAt`; expired проценты suppress-ятся в `ukwn`, но JSONL токены/стоимость остаются видимыми. API tier живёт отдельным разделом дропдауна.
 
@@ -46,23 +46,23 @@ Subscription-источники **объединяются**: cookies дают �
 
 Открыть: `⌘,` в меню или кнопка "Settings…" в дропдауне.
 
-Слева группа **Providers** (Claude Code, ChatGPT / Codex, Gemini, Kimi, GLM) и **About**. Страница каждого провайдера начинается с переключателя **Show in menu bar and menu** (Gemini, Kimi и GLM по умолчанию скрыты), затем идут настройки подключения.
+Слева группа **Providers** (Anthropic, OpenAI, Google, Moonshot, Z.ai) и **About**. Страница каждого провайдера начинается с переключателя **Show in menu bar and menu** (Google, Moonshot и Z.ai по умолчанию скрыты), затем идут настройки подключения.
 
-Страницы Claude Code и ChatGPT содержат:
+Страницы Anthropic и OpenAI содержат:
 
 1. **Subscription cookies** — включить/выключить, выбрать браузер, кнопка "Test connection".
 2. **Admin API key** — ввести ключ, сохраняется в Keychain, кнопка "Test".
 3. **Display source** — что показывать в menubar: subscription или API tier.
 
-## Лимиты аккаунтов Gemini, Kimi и GLM
+## Лимиты аккаунтов Google, Moonshot и Z.ai
 
-Откройте **Settings → Providers → Gemini / Kimi / GLM** и включите **Read account limits**. Провайдер автоматически добавится в menubar; видимость меняется переключателем на той же странице. **Test connection** проверяет доступ к квотам. По умолчанию подключения выключены.
+Откройте **Settings → Providers → Google / Moonshot / Z.ai** и включите **Read account limits**. Провайдер автоматически добавится в menubar; видимость меняется переключателем на той же странице. **Test connection** проверяет доступ к квотам. По умолчанию подключения выключены.
 
 | Провайдер | Подключение | Что отображается |
 | --- | --- | --- |
-| **Gemini** | Источник на выбор: Google login в Gemini CLI (`~/.gemini/oauth_creds.json`) или в Antigravity CLI `agy` (Keychain item `gemini`/`antigravity`, только чтение); при необходимости Google Cloud project ID | Gemini CLI: квоты Code Assist по моделям. agy: квоты моделей Antigravity (`fetchAvailableModels`). Время сброса |
-| **Kimi** | Логин Kimi Code CLI (`~/.kimi-code`, только чтение, пока токен CLI активен ~15 мин), иначе Kimi Code API key и регион ключа (`kimi.ai` / `kimi.com`) | 5h, недельная и месячные квоты, возвращённые Kimi Code |
-| **GLM** | GLM Coding Plan API key и регион Z.ai / Zhipu | Окна квот coding plan и tools, возвращённые провайдером |
+| **Google** | Источник на выбор: Antigravity CLI `agy` (`agy usage --json` + fallback через Keychain `gemini`/`antigravity`, только чтение) или Google login в Gemini CLI (`~/.gemini/oauth_creds.json`); при необходимости Google Cloud project ID | agy: 5h и недельные группы квот Antigravity (Gemini и Claude/GPT) или квоты моделей. Gemini CLI: квоты Code Assist по моделям. Время сброса |
+| **Moonshot** | Логин Kimi Code CLI (`~/.kimi-code`, только чтение, пока токен CLI активен ~15 мин), иначе Kimi Code API key и регион ключа (`kimi.ai` / `kimi.com`) | 5h, недельная и месячные квоты, возвращённые Kimi Code |
+| **Z.ai** | GLM Coding Plan API key и регион Z.ai / Zhipu | Окна квот coding plan и tools, возвращённые провайдером |
 
 Menubar показывает **оставшийся процент самой ограниченной из возвращённых квот**. Дропдаун показывает каждую квоту отдельно и время сброса. Если хотя бы одна ранее полученная квота истекла, общий процент становится `ukwn`; старые данные не выдаются за актуальные. TTL: fresh ≤2 минуты, stale ≤30 минут, затем процент скрывается; наступивший reset также скрывает процент до следующего успешного запроса. Ошибки подключения видны рядом с провайдером.
 
@@ -80,7 +80,7 @@ Menubar показывает **оставшийся процент самой о
 
 ## Cookies (opt-in)
 
-Включается в Settings → Providers → Claude Code / ChatGPT → "Use browser session cookies". По умолчанию выключено.
+Включается в Settings → Providers → Anthropic / OpenAI → "Use browser session cookies". По умолчанию выключено.
 
 Поддержанные браузеры: **Safari, Chrome, Brave, Edge**. У Chromium-семейства cookies лежат в SQLite + AES-зашифрованы Keychain-ключом "Chrome Safe Storage" (Chrome 130+ префиксует value SHA256-хэшем — мы это учитываем); у Safari — бинарный `~/Library/Cookies/Cookies.binarycookies`.
 

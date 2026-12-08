@@ -83,16 +83,16 @@ struct MenuContentView: View {
     private var providerSections: some View {
         VStack(alignment: .leading, spacing: 0) {
             if showClaude {
-                // ── Claude primary section ───────────────────────────────
+                // ── Anthropic primary section ────────────────────────────
                 providerSection(
                     icon: "brain",
-                    title: viewModel.usesAPIDisplay(for: .claude) ? "Claude API" : "Claude Code",
+                    title: viewModel.usesAPIDisplay(for: .claude) ? "Anthropic API" : "Anthropic",
                     snapshot: viewModel.snapshot(for: .claude),
                     status: viewModel.claudeStatus,
                     provider: viewModel.usesAPIDisplay(for: .claude) ? nil : .claude
                 )
 
-                // ── Claude API secondary section (only when distinct) ────
+                // ── Anthropic API secondary section (only when distinct) ─
                 if let apiSnap = viewModel.claudeApiSnapshot, !viewModel.usesAPIDisplay(for: .claude) {
                     Divider().padding(.vertical, 4)
                     if viewModel.claudeSnapshot != nil {
@@ -107,7 +107,7 @@ struct MenuContentView: View {
                     }
                     providerSection(
                         icon: "bolt.circle",
-                        title: "Claude API",
+                        title: "Anthropic API",
                         snapshot: apiSnap,
                         status: nil,
                         provider: nil
@@ -120,10 +120,10 @@ struct MenuContentView: View {
             }
 
             if showOpenAI {
-                // ── Codex / ChatGPT primary section ─────────────────────
+                // ── OpenAI primary section ───────────────────────────────
                 providerSection(
                     icon: "message.fill",
-                    title: viewModel.usesAPIDisplay(for: .codex) ? "OpenAI API" : "ChatGPT / Codex",
+                    title: viewModel.usesAPIDisplay(for: .codex) ? "OpenAI API" : "OpenAI",
                     snapshot: viewModel.snapshot(for: .codex),
                     status: viewModel.codexStatus,
                     provider: viewModel.usesAPIDisplay(for: .codex) ? nil : .codex
@@ -170,9 +170,17 @@ struct MenuContentView: View {
     // MARK: - Provider section
 
     private func quotaSectionTitle(for provider: Provider) -> String {
-        guard provider == .gemini else { return provider.displayName }
-        return AccountQuotaConfiguration.load(provider: .gemini).source == GeminiQuotaSource.antigravity
-            ? "Gemini · Antigravity" : "Gemini Code Assist"
+        switch provider {
+        case .gemini:
+            return AccountQuotaConfiguration.load(provider: .gemini).source == GeminiQuotaSource.antigravity
+                ? "Google · Antigravity" : "Google · Gemini CLI"
+        case .kimi:
+            return "Moonshot · Kimi"
+        case .glm:
+            return "Z.ai · GLM"
+        case .claude, .codex:
+            return provider.displayName
+        }
     }
 
     private func accountQuotaSection(provider: Provider) -> some View {

@@ -131,15 +131,15 @@ extension Provider {
     var dataSourceSummary: String {
         switch self {
         case .claude:
-            return "Limit % comes from your claude.ai browser session. Local Claude Code and Pi logs add tokens and cost."
+            return "Claude subscription limit % from your claude.ai browser session. Local Claude Code and Pi logs add tokens and cost."
         case .codex:
-            return "Limit % comes from your chatgpt.com browser session. Local Codex CLI and Pi logs add tokens and cost."
+            return "ChatGPT / Codex limit % from your chatgpt.com browser session. Local Codex CLI and Pi logs add tokens and cost."
         case .gemini:
-            return "Model quotas from Google, using your Gemini CLI or Antigravity (agy) sign-in. gemini.google.com chat limits are not available."
+            return "Antigravity (agy) and Gemini CLI quotas from Google. gemini.google.com chat limits are not available."
         case .kimi:
-            return "Kimi Code quotas, using your Kimi Code CLI sign-in while it is active, or a Kimi Code API key."
+            return "Kimi Code quotas from Moonshot AI, using your Kimi Code CLI sign-in while it is active, or a Kimi Code API key."
         case .glm:
-            return "GLM Coding Plan quotas from Z.ai or Zhipu, using a Coding Plan API key."
+            return "GLM Coding Plan quotas from Z.ai (Zhipu), using a Coding Plan API key."
         }
     }
 }
@@ -490,7 +490,7 @@ struct AboutTab: View {
                 .font(.subheadline)
                 .foregroundColor(.secondary)
 
-            Text("Menubar usage monitor for Claude, ChatGPT, Gemini, Kimi, and GLM.")
+            Text("Menubar usage monitor for Anthropic, OpenAI, Google, Moonshot, and Z.ai.")
                 .font(.body)
                 .multilineTextAlignment(.center)
                 .foregroundColor(.secondary)

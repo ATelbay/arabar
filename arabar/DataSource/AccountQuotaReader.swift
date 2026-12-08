@@ -2,7 +2,7 @@ import Foundation
 import CoreFoundation
 
 enum AccountQuotaError: LocalizedError {
-    case disabled, missingKey, missingGeminiLogin, missingGeminiClient, credentialsChanged, unauthorized, missingProject, noQuota, invalidResponse
+    case disabled, missingKey, missingGeminiLogin, missingGeminiClient, geminiCLIUnsupported, credentialsChanged, unauthorized, missingProject, noQuota, invalidResponse
     /// Kimi Code CLI is set up but its short-lived token has expired and no API key is saved.
     case kimiCLITokenExpired
     /// Antigravity (agy) source selected but no saved agy sign-in / OAuth client was found.
@@ -11,8 +11,9 @@ enum AccountQuotaError: LocalizedError {
 
     var invalidatesSnapshot: Bool {
         switch self {
-        case .disabled, .missingKey, .missingGeminiLogin, .missingGeminiClient, .credentialsChanged, .unauthorized, .noQuota,
-             .missingAntigravityLogin, .missingAntigravityClient: return true
+        case .disabled, .missingKey, .missingGeminiLogin, .missingGeminiClient, .geminiCLIUnsupported,
+             .credentialsChanged, .unauthorized, .noQuota, .missingAntigravityLogin, .missingAntigravityClient:
+            return true
         case .missingProject, .invalidResponse, .http, .kimiCLITokenExpired: return false
         }
     }
@@ -23,10 +24,11 @@ enum AccountQuotaError: LocalizedError {
         case .missingKey: return "Sign in with Kimi Code CLI or add a coding-plan API key in Settings → Providers."
         case .missingAntigravityLogin: return "No Antigravity sign-in found. Run `agy` and sign in with Google, then refresh."
         case .missingAntigravityClient: return "Could not refresh the Antigravity sign-in: the agy executable was not found. Run `agy` once to refresh it."
-        case .kimiCLITokenExpired: return "Kimi Code CLI sign-in is idle (its token lasts ~15 min). Run `kimi` to refresh it, or add a Kimi Code API key in Settings → Providers → Kimi."
+        case .kimiCLITokenExpired: return "Kimi Code CLI sign-in is idle (its token lasts ~15 min). Run `kimi` to refresh it, or add a Kimi Code API key in Settings → Providers → Moonshot."
         case .missingGeminiLogin: return "Sign in with Google in Gemini CLI first. A readable ~/.gemini/oauth_creds.json is required."
         case .missingGeminiClient: return "Could not locate Gemini CLI’s Google login configuration. Install Gemini CLI through npm or Homebrew, then reconnect."
-        case .credentialsChanged: return "Gemini CLI sign-in changed while refreshing. Refresh account limits again."
+        case .geminiCLIUnsupported: return "Google discontinued Gemini CLI for individual accounts. Switch Source to Antigravity (agy), or enter a Workspace/GCP project ID."
+        case .credentialsChanged: return "Google sign-in changed while refreshing. Refresh account limits again."
         case .unauthorized: return "Access rejected or expired. Reconnect your account in Settings → Providers."
         case .missingProject: return "Google did not return a project. Enter your Code Assist project ID in Settings."
         case .noQuota: return "The account returned no supported quota data. Check your plan and account dashboard."
@@ -38,6 +40,12 @@ enum AccountQuotaError: LocalizedError {
 
 /// Reads account quotas only. No prompts, token logs, or inference requests are involved.
 actor AccountQuotaReader {
+    #if arch(arm64)
+    private static let geminiCLIUserAgent = "GeminiCLI/0.36.0 (darwin; arm64)"
+    #else
+    private static let geminiCLIUserAgent = "GeminiCLI/0.36.0 (darwin; x64)"
+    #endif
+
     private let session: URLSession
     private let readGeminiCredentials: () throws -> Data
     private let readKimiCLI: () -> KimiCodeCLIAuth?
@@ -45,8 +53,10 @@ actor AccountQuotaReader {
     private let readAntigravity: () -> AntigravityCredentials?
     private let antigravityClients: () -> [GeminiOAuthClient]
     private let antigravityProject: () -> String?
+    private let runAntigravityUsage: (String) async -> Data?
     private var antigravityToken: (refreshToken: String, token: String, expiresAt: Date)?
     private var antigravityClient: GeminiOAuthClient?
+    private var antigravityFetches: [String: (id: UUID, task: Task<AccountQuotaSnapshot, Error>)] = [:]
     private var geminiToken: (credentials: Data, token: String, expiresAt: Date)?
     private var geminiRefreshes: [Data: (id: UUID, task: Task<(token: String, expiresAt: Date), Error>)] = [:]
 
@@ -59,7 +69,10 @@ actor AccountQuotaReader {
          antigravityClients: @escaping () -> [GeminiOAuthClient] = {
              AntigravityAuth.oauthClients(in: AntigravityAuth.binaryURL())
          },
-         antigravityProject: @escaping () -> String? = { AntigravityAuth.projectId() }) {
+         antigravityProject: @escaping () -> String? = { AntigravityAuth.projectId() },
+         runAntigravityUsage: @escaping (String) async -> Data? = {
+             await AntigravityAuth.fetchUsageCommandJSON(project: $0)
+         }) {
         self.session = session
         self.readGeminiCredentials = readGeminiCredentials
         self.readKimiCLI = readKimiCLI
@@ -67,6 +80,7 @@ actor AccountQuotaReader {
         self.readAntigravity = readAntigravity
         self.antigravityClients = antigravityClients
         self.antigravityProject = antigravityProject
+        self.runAntigravityUsage = runAntigravityUsage
     }
 
     func fetch(configuration: AccountQuotaConfiguration) async throws -> AccountQuotaSnapshot {
@@ -145,16 +159,30 @@ actor AccountQuotaReader {
         let base = "https://cloudcode-pa.googleapis.com/v1internal:"
         var projectID = project.trimmingCharacters(in: .whitespacesAndNewlines)
         if projectID.isEmpty {
-            let data = try await request(url: base + "loadCodeAssist", authorization: "Bearer \(token)", body: [
-                "metadata": ["ideType": "IDE_UNSPECIFIED", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI"],
-                "mode": "HEALTH_CHECK"
-            ])
+            let data = try await request(
+                url: base + "loadCodeAssist",
+                authorization: "Bearer \(token)",
+                body: [
+                    "metadata": ["ideType": "IDE_UNSPECIFIED", "platform": "PLATFORM_UNSPECIFIED", "pluginType": "GEMINI"],
+                    "mode": "HEALTH_CHECK"
+                ],
+                userAgent: Self.geminiCLIUserAgent
+            )
             let object = try Self.object(data)
             projectID = object["cloudaicompanionProject"] as? String ?? ""
+            if projectID.isEmpty,
+               let ineligible = object["ineligibleTiers"] as? [[String: Any]],
+               ineligible.contains(where: { ($0["reasonCode"] as? String) == "UNSUPPORTED_CLIENT" }) {
+                throw AccountQuotaError.geminiCLIUnsupported
+            }
         }
         guard !projectID.isEmpty else { throw AccountQuotaError.missingProject }
-        let data = try await request(url: base + "retrieveUserQuota", authorization: "Bearer \(token)",
-                                     body: ["project": projectID, "userAgent": "arabar"])
+        let data = try await request(
+            url: base + "retrieveUserQuota",
+            authorization: "Bearer \(token)",
+            body: ["project": projectID],
+            userAgent: Self.geminiCLIUserAgent
+        )
         return try Self.parse(data: data, provider: .gemini, now: Date())
     }
 
@@ -191,31 +219,117 @@ actor AccountQuotaReader {
     // MARK: - Antigravity (agy)
 
     private func fetchAntigravity(project: String) async throws -> AccountQuotaSnapshot {
-        guard let credentials = readAntigravity() else { throw AccountQuotaError.missingAntigravityLogin }
-        let explicitProject = project.trimmingCharacters(in: .whitespacesAndNewlines)
-        let projectID = explicitProject.isEmpty ? antigravityProject() : explicitProject
-        let token = try await antigravityAccessToken(credentials)
+        let key = project.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fetchOp: (id: UUID, task: Task<AccountQuotaSnapshot, Error>)
+        if let pending = antigravityFetches[key] {
+            fetchOp = pending
+        } else {
+            fetchOp = (UUID(), Task { try await self.performFetchAntigravity(explicitProject: key) })
+            antigravityFetches[key] = fetchOp
+        }
         do {
-            return try await antigravityQuota(token: token, project: projectID)
-        } catch AccountQuotaError.unauthorized {
-            let refreshed = try await antigravityAccessToken(credentials, rejectedToken: token)
-            return try await antigravityQuota(token: refreshed, project: projectID)
+            let snapshot = try await fetchOp.task.value
+            if antigravityFetches[key]?.id == fetchOp.id { antigravityFetches[key] = nil }
+            return snapshot
+        } catch {
+            if antigravityFetches[key]?.id == fetchOp.id { antigravityFetches[key] = nil }
+            throw error
         }
     }
 
-    /// agy's own model quotas; falls back to the Code Assist bucket report for the same
-    /// project if the model list carries no quota information.
-    private func antigravityQuota(token: String, project: String?) async throws -> AccountQuotaSnapshot {
-        let body: [String: Any] = project.map { ["project": $0] } ?? [:]
-        let models = try await request(url: AntigravityAuth.quotaBaseURL + "fetchAvailableModels",
-                                       authorization: "Bearer \(token)", body: body)
-        let windows = try Self.parseAntigravityModels(data: models)
-        if !windows.isEmpty {
+    private func performFetchAntigravity(explicitProject: String) async throws -> AccountQuotaSnapshot {
+        let readCreds = readAntigravity
+        guard let credentials = await Task.detached(operation: readCreds).value else {
+            throw AccountQuotaError.missingAntigravityLogin
+        }
+
+        // Prefer `agy usage --json` when available: it handles Antigravity's AICode/Mendel
+        // routing for Gemini 4 + Claude/GPT quota groups without duplicating internal flags.
+        if let usageData = await runAntigravityUsage(explicitProject),
+           let windows = try? Self.parseAntigravityQuotaSummary(data: usageData),
+           !windows.isEmpty {
+            try await verifyAntigravityLoginUnchanged(initial: credentials)
             return AccountQuotaSnapshot(provider: .gemini, generatedAt: Date(), windows: windows)
         }
-        guard let project else { throw AccountQuotaError.noQuota }
-        let buckets = try await request(url: AntigravityAuth.quotaBaseURL + "retrieveUserQuota",
-                                        authorization: "Bearer \(token)", body: ["project": project, "userAgent": "arabar"])
+
+        let projectID = explicitProject.isEmpty ? antigravityProject() : explicitProject
+        let token = try await antigravityAccessToken(credentials)
+        let snapshot: AccountQuotaSnapshot
+        do {
+            snapshot = try await antigravityQuota(token: token, project: projectID)
+        } catch AccountQuotaError.unauthorized {
+            let refreshed = try await antigravityAccessToken(credentials, rejectedToken: token)
+            snapshot = try await antigravityQuota(token: refreshed, project: projectID)
+        }
+        try await verifyAntigravityLoginUnchanged(initial: credentials)
+        return snapshot
+    }
+
+    private func verifyAntigravityLoginUnchanged(initial: AntigravityCredentials) async throws {
+        let readCreds = readAntigravity
+        guard let current = await Task.detached(operation: readCreds).value else {
+            throw AccountQuotaError.credentialsChanged
+        }
+        if let initialRefresh = initial.refreshToken {
+            guard current.refreshToken == initialRefresh else { throw AccountQuotaError.credentialsChanged }
+        } else {
+            guard current.accessToken == initial.accessToken else { throw AccountQuotaError.credentialsChanged }
+        }
+    }
+
+    /// agy's own model / group quotas over Cloud Code HTTP; requires an `antigravity/<version>`
+    /// User-Agent or Cloud Code rejects the call with 403 PERMISSION_DENIED.
+    /// Does not swallow `.unauthorized`, network, or 5xx errors so token refresh retry and
+    /// sticky snapshot TTL preservation work reliably.
+    private func antigravityQuota(token: String, project: String?) async throws -> AccountQuotaSnapshot {
+        let ua = AntigravityAuth.userAgent
+        let body: [String: Any] = project.map { ["project": $0] } ?? [:]
+        let models = try await request(
+            url: AntigravityAuth.quotaBaseURL + "fetchAvailableModels",
+            authorization: "Bearer \(token)",
+            body: body,
+            userAgent: ua
+        )
+        let modelWindows = try Self.parseAntigravityModels(data: models)
+        if !modelWindows.isEmpty {
+            return AccountQuotaSnapshot(provider: .gemini, generatedAt: Date(), windows: modelWindows)
+        }
+
+        do {
+            let summaryData = try await request(
+                url: AntigravityAuth.quotaBaseURL + "retrieveUserQuotaSummary",
+                authorization: "Bearer \(token)",
+                body: body,
+                userAgent: ua
+            )
+            if let summaryWindows = try? Self.parseAntigravityQuotaSummary(data: summaryData),
+               !summaryWindows.isEmpty {
+                return AccountQuotaSnapshot(provider: .gemini, generatedAt: Date(), windows: summaryWindows)
+            }
+        } catch AccountQuotaError.http(404), AccountQuotaError.invalidResponse {
+            // Endpoint absent or unrecognized payload: fall through to Code Assist buckets.
+        }
+
+        var resolvedProject = project
+        if resolvedProject == nil {
+            let assistData = try await request(
+                url: AntigravityAuth.quotaBaseURL + "loadCodeAssist",
+                authorization: "Bearer \(token)",
+                body: ["metadata": ["ideType": "ANTIGRAVITY"]],
+                userAgent: ua
+            )
+            let assistObj = try Self.object(assistData)
+            if let discovered = assistObj["cloudaicompanionProject"] as? String, !discovered.isEmpty {
+                resolvedProject = discovered
+            }
+        }
+        guard let resolvedProject else { throw AccountQuotaError.noQuota }
+        let buckets = try await request(
+            url: AntigravityAuth.quotaBaseURL + "retrieveUserQuota",
+            authorization: "Bearer \(token)",
+            body: ["project": resolvedProject],
+            userAgent: ua
+        )
         return try Self.parse(data: buckets, provider: .gemini, now: Date())
     }
 
@@ -251,23 +365,153 @@ actor AccountQuotaReader {
         throw AccountQuotaError.unauthorized
     }
 
+    /// Parses `agy usage --json` (`command.data.groups`) as well as Cloud Code / AICode
+    /// `QuotaSummary` responses (`quotaSummary.groups` or top-level `groups` / `buckets`).
+    static func parseAntigravityQuotaSummary(data: Data) throws -> [AccountQuotaWindow] {
+        let root = try jsonObjectAllowingTrailingJSONLine(data)
+        if let status = root["status"] as? String, status != "SUCCESS" {
+            throw AccountQuotaError.invalidResponse
+        }
+        let summary: [String: Any]
+        if let command = root["command"] as? [String: Any],
+           let commandData = command["data"] as? [String: Any] {
+            summary = commandData
+        } else if let nested = root["quotaSummary"] as? [String: Any] {
+            summary = nested
+        } else {
+            summary = root
+        }
+
+        var windows: [AccountQuotaWindow] = []
+        var seen: Set<String> = []
+        let groups = summary["groups"] as? [[String: Any]] ?? []
+        for (groupIndex, group) in groups.enumerated() {
+            let rawGroup = ((group["name"] as? String) ?? (group["displayName"] as? String) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let shortGroup = shortenAntigravityGroupName(rawGroup)
+            var groupEntries: [(priority: Int, index: Int, window: AccountQuotaWindow)] = []
+
+            for (bucketIndex, bucket) in (group["buckets"] as? [[String: Any]] ?? []).enumerated() {
+                if bucket["disabled"] as? Bool == true { continue }
+                guard let remaining = quotaSummaryRemaining(bucket) else { continue }
+                let rawWindow = (bucket["window"] as? String) ?? (bucket["refreshWindowLabel"] as? String) ?? ""
+                let rawName = (bucket["name"] as? String) ?? (bucket["displayName"] as? String) ?? ""
+                let (windowLabel, priority) = formatAntigravityWindowLabel(window: rawWindow, name: rawName)
+                let label = shortGroup.isEmpty ? windowLabel : "\(shortGroup) · \(windowLabel)"
+                let rawID = (bucket["id"] as? String) ?? (bucket["bucketId"] as? String) ?? "b\(bucketIndex)"
+                let id = "agy-g\(groupIndex)-\(rawID)"
+                guard seen.insert(id).inserted else { continue }
+                let resetAt = date(bucket["reset_time"] ?? bucket["resetTime"])
+                groupEntries.append((priority, bucketIndex, .init(id: id, label: label, remainingFraction: remaining, resetAt: resetAt)))
+            }
+
+            groupEntries.sort { lhs, rhs in
+                lhs.priority != rhs.priority ? lhs.priority < rhs.priority : lhs.index < rhs.index
+            }
+            windows.append(contentsOf: groupEntries.map(\.window))
+        }
+
+        if windows.isEmpty {
+            for (bucketIndex, bucket) in (summary["buckets"] as? [[String: Any]] ?? []).enumerated() {
+                if bucket["disabled"] as? Bool == true { continue }
+                guard let remaining = quotaSummaryRemaining(bucket) else { continue }
+                let rawWindow = (bucket["window"] as? String) ?? (bucket["refreshWindowLabel"] as? String) ?? ""
+                let rawName = (bucket["name"] as? String) ?? (bucket["displayName"] as? String)
+                    ?? ((bucket["model"] as? [String: Any])?["displayName"] as? String) ?? "Quota"
+                let (label, _) = formatAntigravityWindowLabel(window: rawWindow, name: rawName)
+                let rawID = (bucket["id"] as? String) ?? (bucket["bucketId"] as? String) ?? "b\(bucketIndex)"
+                let id = "agy-" + rawID
+                if seen.insert(id).inserted {
+                    windows.append(.init(id: id, label: label, remainingFraction: remaining,
+                                         resetAt: date(bucket["reset_time"] ?? bucket["resetTime"])))
+                }
+            }
+        }
+        return windows
+    }
+
+    private static func quotaSummaryRemaining(_ bucket: [String: Any]) -> Double? {
+        if let raw = bucket["remaining_fraction"] ?? bucket["remainingFraction"] {
+            return fraction(raw)
+        }
+        // In proto3 JSON an exhausted scalar remainingFraction (0.0) is omitted while the
+        // bucket still carries a reset timestamp; an unconfigured/unlimited bucket without
+        // either field must not be fabricated as 0%.
+        let hasReset = (bucket["reset_time"] ?? bucket["resetTime"]) != nil
+        if hasReset && bucket["remaining_amount"] == nil && bucket["remainingAmount"] == nil {
+            return 0
+        }
+        return nil
+    }
+
+    private static func shortenAntigravityGroupName(_ name: String) -> String {
+        for suffix in [" Models", " models"] where name.hasSuffix(suffix) && name.count > suffix.count {
+            return String(name.dropLast(suffix.count))
+        }
+        return name
+    }
+
+    private static func formatAntigravityWindowLabel(window: String, name: String) -> (label: String, priority: Int) {
+        let trimmedWindow = window.trimmingCharacters(in: .whitespacesAndNewlines)
+        switch trimmedWindow.lowercased() {
+        case "5h": return ("5h", 0)
+        case "daily", "24h", "1d": return ("Daily", 1)
+        case "weekly", "7d", "1w": return ("Weekly", 2)
+        case "monthly", "30d": return ("Monthly", 3)
+        case "" :
+            var cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            for suffix in [" Limit Remaining", " Remaining"] where cleaned.hasSuffix(suffix) && cleaned.count > suffix.count {
+                cleaned = String(cleaned.dropLast(suffix.count))
+                break
+            }
+            if cleaned.caseInsensitiveCompare("Five Hour") == .orderedSame { return ("5h", 0) }
+            if cleaned.caseInsensitiveCompare("Weekly") == .orderedSame { return ("Weekly", 2) }
+            return (cleaned.isEmpty ? "Quota" : cleaned, 4)
+        default:
+            return (trimmedWindow, 4)
+        }
+    }
+
+    private static func jsonObjectAllowingTrailingJSONLine(_ data: Data) throws -> [String: Any] {
+        if let direct = try? object(data) { return direct }
+        if let text = String(data: data, encoding: .utf8) {
+            for line in text.split(whereSeparator: \.isNewline).reversed() {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("{"), let parsed = try? object(Data(trimmed.utf8)) {
+                    return parsed
+                }
+            }
+        }
+        throw AccountQuotaError.invalidResponse
+    }
+
     /// Tolerant reader for `fetchAvailableModels`: any object carrying `quotaInfo` is one
     /// quota row, labelled by its display name, model id or map key. In proto3 JSON a zero
     /// `remainingFraction` is omitted, so a quotaInfo without it means an exhausted quota.
+    /// Multiple model IDs that alias to the same display label are collapsed to the tightest quota.
     static func parseAntigravityModels(data: Data) throws -> [AccountQuotaWindow] {
         let root = try object(data)
-        var windows: [AccountQuotaWindow] = []
-        var seen: Set<String> = []
+        struct RawModelWindow {
+            let id: String
+            let label: String
+            let remaining: Double
+            let resetAt: Date?
+            let isUnnamedTabModel: Bool
+        }
+        var collected: [RawModelWindow] = []
+        var seenIDs: Set<String> = []
         func visit(_ value: Any, key: String?) {
             if let dict = value as? [String: Any] {
                 if let quota = dict["quotaInfo"] as? [String: Any] {
                     let remaining = quota["remainingFraction"] == nil ? 0 : fraction(quota["remainingFraction"])
-                    let label = (dict["displayName"] as? String) ?? (dict["modelId"] as? String)
+                    let displayName = (dict["displayName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                    let label = displayName ?? (dict["modelId"] as? String)
                         ?? (dict["model"] as? String) ?? key ?? "Model quota"
                     let id = "agy-" + ((dict["modelId"] as? String) ?? key ?? label)
-                    if let remaining, seen.insert(id).inserted {
-                        windows.append(.init(id: id, label: label, remainingFraction: remaining,
-                                             resetAt: date(quota["resetTime"])))
+                    let isUnnamedTab = displayName == nil && (key?.hasPrefix("tab_") == true)
+                    if let remaining, seenIDs.insert(id).inserted {
+                        collected.append(.init(id: id, label: label, remaining: remaining,
+                                               resetAt: date(quota["resetTime"]), isUnnamedTabModel: isUnnamedTab))
                     }
                     return
                 }
@@ -277,7 +521,26 @@ actor AccountQuotaReader {
             }
         }
         visit(root, key: nil)
-        return windows.sorted { $0.label.localizedStandardCompare($1.label) == .orderedAscending }
+        let hasNamedModels = collected.contains { !$0.isUnnamedTabModel }
+        let filtered = (hasNamedModels ? collected.filter { !$0.isUnnamedTabModel } : collected)
+            .sorted { lhs, rhs in
+                lhs.label != rhs.label ? lhs.label < rhs.label : lhs.id < rhs.id
+            }
+
+        var byLabel: [String: AccountQuotaWindow] = [:]
+        for item in filtered {
+            let candidate = AccountQuotaWindow(id: item.id, label: item.label,
+                                               remainingFraction: item.remaining, resetAt: item.resetAt)
+            if let existing = byLabel[item.label] {
+                if item.remaining < existing.remainingFraction
+                    || (item.remaining == existing.remainingFraction && existing.resetAt == nil && item.resetAt != nil) {
+                    byLabel[item.label] = candidate
+                }
+            } else {
+                byLabel[item.label] = candidate
+            }
+        }
+        return byLabel.values.sorted { $0.label.localizedStandardCompare($1.label) == .orderedAscending }
     }
 
     private func refreshGoogleToken(credentials: Data) async throws -> (token: String, expiresAt: Date) {
@@ -300,11 +563,12 @@ actor AccountQuotaReader {
         return (token, Date().addingTimeInterval(lifetime))
     }
 
-    private func request(url: String, authorization: String?, body: [String: Any]? = nil, formEncoded: Bool = false) async throws -> Data {
+    private func request(url: String, authorization: String?, body: [String: Any]? = nil,
+                         formEncoded: Bool = false, userAgent: String = "arabar/1.0") async throws -> Data {
         var request = URLRequest(url: URL(string: url)!, timeoutInterval: 20)
         request.setValue(authorization, forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        request.setValue("arabar", forHTTPHeaderField: "User-Agent")
+        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         if let body {
             request.httpMethod = "POST"
             if formEncoded {
@@ -454,8 +718,19 @@ actor AccountQuotaReader {
         guard let value = value as? String else { return nil }
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = formatter.date(from: value) { return date }
+        if let parsed = formatter.date(from: value) {
+            return parsed.timeIntervalSince1970 > 0 ? parsed : nil
+        }
         formatter.formatOptions = [.withInternetDateTime]
-        return formatter.date(from: value)
+        if let parsed = formatter.date(from: value) {
+            return parsed.timeIntervalSince1970 > 0 ? parsed : nil
+        }
+        // Go marshals time.Time with nanoseconds, which ISO8601DateFormatter rejects.
+        if let dot = value.firstIndex(of: "."),
+           let zone = value[dot...].firstIndex(where: { $0 == "Z" || $0 == "+" || $0 == "-" }),
+           let parsed = formatter.date(from: String(value[..<dot]) + String(value[zone...])) {
+            return parsed.timeIntervalSince1970 > 0 ? parsed : nil
+        }
+        return nil
     }
 }

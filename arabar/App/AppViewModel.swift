@@ -84,6 +84,8 @@ final class AppViewModel: ObservableObject {
     private var lastOpenAICookieSource: String
     private var apiKeyRevisions: [String: Int] = [:]
     private var settingsRevision: Int = 0
+    private var needsFollowUpRefresh: Bool = false
+    private var scheduledRefreshTask: Task<Void, Never>?
     private var cancellables: Set<AnyCancellable> = []
 
     private let bufferFile: URL = {
@@ -106,6 +108,9 @@ final class AppViewModel: ObservableObject {
         lastOpenAICookieSource = UserDefaults.standard.string(forKey: "cookies.source.openai") ?? "safari"
         for account in [KeychainAccount.anthropicAdminKey, KeychainAccount.openaiAdminKey] {
             apiKeyRevisions[account] = UserDefaults.standard.integer(forKey: "\(account).revision")
+        }
+        for provider in Provider.accountQuotaProviders {
+            quotaConfigurations[provider] = AccountQuotaConfiguration.load(provider: provider)
         }
         let url = bufferFile
         bufferLoadTask = Task.detached(priority: .userInitiated) {
@@ -134,13 +139,18 @@ final class AppViewModel: ObservableObject {
                         else { self.codexApiSnapshot = nil }
                     }
                 }
+                var shouldRefreshQuotas = false
                 for provider in Provider.accountQuotaProviders {
                     let configuration = AccountQuotaConfiguration.load(provider: provider)
                     if self.quotaConfigurations[provider] != configuration {
                         self.accountQuotas[provider] = nil
                         self.accountQuotaErrors[provider] = nil
                         self.quotaConfigurations[provider] = configuration
+                        if configuration.enabled { shouldRefreshQuotas = true }
                     }
+                }
+                if shouldRefreshQuotas {
+                    self.scheduleRefresh()
                 }
                 let cookiesClaudeOn = UserDefaults.standard.bool(forKey: "cookies.enabled.claude")
                 let cookiesOpenAIOn = UserDefaults.standard.bool(forKey: "cookies.enabled.openai")
@@ -168,12 +178,42 @@ final class AppViewModel: ObservableObject {
 
     // MARK: - Public refresh
 
+    /// Debounced refresh trigger for Settings changes. Coalesces rapid configuration edits
+    /// and queues a single follow-up pass if a refresh is already in flight.
+    func scheduleRefresh(delayNanoseconds: UInt64 = 400_000_000) {
+        scheduledRefreshTask?.cancel()
+        if isRefreshing {
+            needsFollowUpRefresh = true
+            return
+        }
+        scheduledRefreshTask = Task { [weak self] in
+            if delayNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: delayNanoseconds)
+            }
+            guard !Task.isCancelled, let self else { return }
+            if self.isRefreshing {
+                self.needsFollowUpRefresh = true
+            } else {
+                await self.refresh()
+            }
+        }
+    }
+
     func refresh() async {
         guard !isRefreshing else { return }
+        scheduledRefreshTask?.cancel()
+        scheduledRefreshTask = nil
         isRefreshing = true
+        needsFollowUpRefresh = false
         lastError = nil
         localReadFailures.removeAll()
-        defer { isRefreshing = false }
+        defer {
+            isRefreshing = false
+            if needsFollowUpRefresh {
+                needsFollowUpRefresh = false
+                Task { await refresh() }
+            }
+        }
 
         let now = Date()
         let revisionAtStart = settingsRevision

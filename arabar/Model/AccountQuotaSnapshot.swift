@@ -39,11 +39,15 @@ struct AccountQuotaConfiguration: Equatable {
 
     static func load(provider: Provider, defaults: UserDefaults = .standard) -> Self {
         let prefix = "quota.\(provider.rawValue)"
+        let source = defaults.string(forKey: "\(prefix).source") ?? GeminiQuotaSource.antigravity
+        let projectKey = (provider == .gemini && source == GeminiQuotaSource.antigravity)
+            ? "\(prefix).agyProject"
+            : "\(prefix).project"
         return Self(provider: provider, enabled: defaults.bool(forKey: "\(prefix).enabled"),
                     region: defaults.string(forKey: "\(prefix).region") ?? "global",
-                    project: defaults.string(forKey: "\(prefix).project") ?? "",
+                    project: defaults.string(forKey: projectKey) ?? "",
                     revision: defaults.integer(forKey: "\(prefix).revision"),
-                    source: defaults.string(forKey: "\(prefix).source") ?? GeminiQuotaSource.cli)
+                    source: source)
     }
 
     var keychainAccount: String { "quota.key.\(provider.rawValue)" }

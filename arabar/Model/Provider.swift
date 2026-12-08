@@ -13,11 +13,11 @@ enum Provider: String, Codable, CaseIterable {
 
     var displayName: String {
         switch self {
-        case .claude: return "Claude Code"
-        case .codex: return "ChatGPT / Codex"
-        case .gemini: return "Gemini"
-        case .kimi: return "Kimi"
-        case .glm: return "GLM"
+        case .claude: return "Anthropic"
+        case .codex: return "OpenAI"
+        case .gemini: return "Google"
+        case .kimi: return "Moonshot"
+        case .glm: return "Z.ai"
         }
     }
 
