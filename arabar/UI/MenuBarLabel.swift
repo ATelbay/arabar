@@ -69,7 +69,6 @@ struct MenuBarLabel: View {
                 now: now
             )
         } ?? false
-        let logoName = (provider == .claude) ? "AnthropicLogo" : "OpenAILogo"
         let isAlerting = status?.level == .partialOutage || status?.level == .majorOutage
 
         HStack(spacing: 3) {
@@ -78,21 +77,18 @@ struct MenuBarLabel: View {
                     .font(.system(size: 9))
                     .foregroundColor(.orange)
             }
+            providerIcon(for: provider, size: 11)
             if provider.usesAccountQuota {
-                Image(systemName: provider.symbolName)
-                    .font(.system(size: 11))
-                Text(provider.displayName)
                 if let remaining = viewModel.accountQuotas[provider]?.remainingFraction(now: now) {
                     Text("\(Int((remaining * 100).rounded()))%")
                         .foregroundColor(color(for: remaining))
-                        .help("Remaining in the most constrained reported quota. Open the menu for all limits.")
+                        .help("\(provider.displayName): remaining in the most constrained reported quota. Open the menu for all limits.")
                 } else {
                     Text("ukwn")
                         .foregroundColor(.secondary)
-                        .help(viewModel.accountQuotaErrors[provider] ?? "Connect your account in Settings → Providers.")
+                        .help(viewModel.accountQuotaErrors[provider] ?? "\(provider.displayName): connect your account in Settings → Providers.")
                 }
             } else {
-                logoImage(named: logoName, size: 11)
                 if !isExpired, let percentUsed = window?.percentUsed {
                     let remaining = 1.0 - percentUsed
                     Text("\(Int((remaining * 100).rounded()))%")
@@ -106,6 +102,16 @@ struct MenuBarLabel: View {
         }
         .transition(.opacity)
         .id(provider)
+    }
+
+    @ViewBuilder
+    private func providerIcon(for provider: Provider, size: CGFloat) -> some View {
+        if let assetName = provider.logoAssetName, NSImage(named: assetName) != nil {
+            logoImage(named: assetName, size: size)
+        } else {
+            Image(systemName: provider.symbolName)
+                .font(.system(size: size))
+        }
     }
 
     private func color(for remaining: Double) -> Color {

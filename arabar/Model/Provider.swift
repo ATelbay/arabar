@@ -30,4 +30,13 @@ enum Provider: String, Codable, CaseIterable {
         case .glm: return "square.stack.3d.up.fill"
         }
     }
+
+    var logoAssetName: String? {
+        switch self {
+        case .claude: return "AnthropicLogo"
+        case .codex: return "OpenAILogo"
+        case .gemini: return "GoogleLogo"
+        case .kimi, .glm: return nil
+        }
+    }
 }

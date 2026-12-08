@@ -185,7 +185,7 @@ struct MenuBarVisibilitySection: View {
         } header: {
             Text("Display")
         } footer: {
-            Text("Shown providers rotate in the menu bar every 30 seconds; right-click the icon to switch. Hidden providers stay configured.")
+            Text("Shown providers rotate in the menu bar every 10 seconds; right-click the icon to switch. Hidden providers stay configured.")
         }
     }
 }

@@ -117,8 +117,8 @@ final class AppViewModel: ObservableObject {
             Self.loadBufferFromDisk(url: url)
         }
 
-        // Rotation timer (30s) — drives menubar provider cycling
-        rotationTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+        // Rotation timer (10s) — drives menubar provider cycling
+        rotationTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.rotationIndex = (self?.rotationIndex ?? 0) &+ 1
             }
