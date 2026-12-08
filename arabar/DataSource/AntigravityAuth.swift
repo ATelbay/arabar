@@ -25,6 +25,35 @@ enum AntigravityAuth {
     static let keychainService = "gemini"
     static let keychainAccount = "antigravity"
     static let quotaBaseURL = "https://daily-cloudcode-pa.googleapis.com/v1internal:"
+    private static let fallbackVersion = "1.5.26"
+    private static let detectedVersion: String = {
+        guard let binary = binaryURL() else { return fallbackVersion }
+        let process = Process()
+        process.executableURL = binary
+        process.arguments = ["--version"]
+        process.standardInput = FileHandle.nullDevice
+        let stdout = Pipe()
+        process.standardOutput = stdout
+        process.standardError = FileHandle.nullDevice
+        do { try process.run() } catch { return fallbackVersion }
+        let data = stdout.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0,
+              let raw = String(data: data, encoding: .utf8)?
+                  .trimmingCharacters(in: .whitespacesAndNewlines),
+              let match = raw.range(of: #"[0-9]+\.[0-9]+\.[0-9]+"#, options: .regularExpression) else {
+            return fallbackVersion
+        }
+        return String(raw[match])
+    }()
+    static var userAgent: String {
+        #if arch(arm64)
+        return "antigravity/\(detectedVersion) darwin/arm64"
+        #else
+        return "antigravity/\(detectedVersion) darwin/amd64"
+        #endif
+    }
+    private static let placeholderProjectIDs: Set<String> = ["default-cli-project"]
 
     // MARK: - Keychain
 
@@ -125,7 +154,166 @@ enum AntigravityAuth {
         let url = home.appendingPathComponent(".gemini/antigravity-cli/cache/default_project_id.txt")
         guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        guard !trimmed.isEmpty, !placeholderProjectIDs.contains(trimmed) else { return nil }
+        return trimmed
+    }
+
+    // MARK: - CLI quota query
+
+    /// Queries `agy usage --json` in a per-call temporary directory with logging suppressed
+    /// and stdout redirected to a temporary file (avoiding pipe EOF hangs if a child process
+    /// inherits stdout). Cleans up the temporary directory before returning.
+    static func fetchUsageCommandJSON(
+        project: String = "",
+        binary: URL? = binaryURL(),
+        timeoutSeconds: TimeInterval = 15
+    ) async -> Data? {
+        guard let binary else { return nil }
+        let fileManager = FileManager.default
+        let runDir = fileManager.temporaryDirectory.appendingPathComponent("arabar-agy-\(UUID().uuidString)", isDirectory: true)
+        let outputFile = runDir.appendingPathComponent("usage.json")
+        do {
+            try fileManager.createDirectory(at: runDir, withIntermediateDirectories: true)
+            _ = fileManager.createFile(atPath: outputFile.path, contents: nil)
+        } catch {
+            try? fileManager.removeItem(at: runDir)
+            return nil
+        }
+        guard let outputHandle = try? FileHandle(forWritingTo: outputFile) else {
+            try? fileManager.removeItem(at: runDir)
+            return nil
+        }
+
+        let process = Process()
+        process.executableURL = binary
+        let trimmedProject = project.trimmingCharacters(in: .whitespacesAndNewlines)
+        var arguments = ["--log-file", "/dev/null"]
+        if !trimmedProject.isEmpty {
+            arguments += ["--project", trimmedProject]
+        }
+        arguments += ["usage", "--json"]
+        process.arguments = arguments
+        process.currentDirectoryURL = runDir
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = outputHandle
+        process.standardError = FileHandle.nullDevice
+
+        let home = fileManager.homeDirectoryForCurrentUser.path
+        var env = ProcessInfo.processInfo.environment
+        if env["HOME"]?.isEmpty != false { env["HOME"] = home }
+        let fallbackPath = "\(home)/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+        if let existingPath = env["PATH"], !existingPath.isEmpty {
+            env["PATH"] = "\(existingPath):\(fallbackPath)"
+        } else {
+            env["PATH"] = fallbackPath
+        }
+        env["NO_COLOR"] = "1"
+        env["TERM"] = "dumb"
+        env["AGY_DISABLE_AUTO_UPDATE"] = "1"
+        env["ANTIGRAVITY_DISABLE_AUTO_UPDATE"] = "1"
+        process.environment = env
+
+        final class ProcessBox: @unchecked Sendable {
+            let lock = NSLock()
+            let process: Process
+            let outputHandle: FileHandle
+            let outputFile: URL
+            let runDir: URL
+            var resumed = false
+            var cancelled = false
+            var started = false
+
+            init(process: Process, outputHandle: FileHandle, outputFile: URL, runDir: URL) {
+                self.process = process
+                self.outputHandle = outputHandle
+                self.outputFile = outputFile
+                self.runDir = runDir
+            }
+
+            func finish(succeeded: Bool, continuation: CheckedContinuation<Data?, Never>) {
+                lock.lock()
+                guard !resumed else {
+                    lock.unlock()
+                    return
+                }
+                resumed = true
+                lock.unlock()
+
+                try? outputHandle.close()
+                let data: Data?
+                if succeeded,
+                   let size = (try? outputFile.resourceValues(forKeys: [.fileSizeKey]).fileSize),
+                   size > 0, size <= 1_048_576 {
+                    data = try? Data(contentsOf: outputFile)
+                } else {
+                    data = nil
+                }
+                try? FileManager.default.removeItem(at: runDir)
+                continuation.resume(returning: data)
+            }
+
+            func cancelAndTerminate() {
+                lock.lock()
+                cancelled = true
+                let wasStarted = started
+                lock.unlock()
+                guard wasStarted else { return }
+                terminateRunningProcess()
+            }
+
+            func terminateRunningProcess() {
+                guard process.isRunning else { return }
+                process.terminate()
+                let pid = process.processIdentifier
+                if pid > 0 {
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) { [process] in
+                        if process.isRunning { kill(pid, SIGKILL) }
+                    }
+                }
+            }
+        }
+
+        let box = ProcessBox(process: process, outputHandle: outputHandle, outputFile: outputFile, runDir: runDir)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Data?, Never>) in
+                process.terminationHandler = { terminated in
+                    box.finish(succeeded: terminated.terminationStatus == 0, continuation: continuation)
+                }
+
+                box.lock.lock()
+                if box.cancelled {
+                    box.lock.unlock()
+                    process.terminationHandler = nil
+                    box.finish(succeeded: false, continuation: continuation)
+                    return
+                }
+                do {
+                    try process.run()
+                    box.started = true
+                    let cancelledDuringStart = box.cancelled
+                    box.lock.unlock()
+                    if cancelledDuringStart {
+                        box.terminateRunningProcess()
+                    }
+                } catch {
+                    box.lock.unlock()
+                    process.terminationHandler = nil
+                    box.finish(succeeded: false, continuation: continuation)
+                    return
+                }
+
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeoutSeconds) {
+                    box.lock.lock()
+                    let alreadyDone = box.resumed
+                    box.lock.unlock()
+                    guard !alreadyDone else { return }
+                    box.terminateRunningProcess()
+                    box.finish(succeeded: false, continuation: continuation)
+                }
+            }
+        } onCancel: {
+            box.cancelAndTerminate()
+        }
     }
 
     // MARK: - OAuth client
@@ -143,37 +331,78 @@ enum AntigravityAuth {
     }
 
     /// Candidate installed-app OAuth clients found in the agy executable. Client IDs and
-    /// secrets are not stored next to each other, so every combination is returned and the
-    /// token endpoint decides which pair is agy's.
+    /// secrets are not stored next to each other, and Go packs `.rodata` string literals by
+    /// length without null terminators, so boundary parsing must not bleed into adjacent strings.
     static func oauthClients(in binary: URL?) -> [GeminiOAuthClient] {
         guard let binary, let data = try? Data(contentsOf: binary, options: .mappedIfSafe) else { return [] }
-        let ids = matches(in: data, anchor: Data(".apps.googleusercontent.com".utf8), anchorIsSuffix: true)
-        let secrets = matches(in: data, anchor: Data("GOCSPX-".utf8), anchorIsSuffix: false)
+        let ids = clientIDs(in: data)
+        let secrets = clientSecrets(in: data)
         return ids.flatMap { id in secrets.map { GeminiOAuthClient(id: id, secret: $0) } }
     }
 
-    private static func matches(in data: Data, anchor: Data, anchorIsSuffix: Bool) -> [String] {
+    private static func clientIDs(in data: Data) -> [String] {
+        let suffix = Data(".apps.googleusercontent.com".utf8)
+        func isLowerAlnum(_ byte: UInt8) -> Bool {
+            (48...57).contains(byte) || (97...122).contains(byte)
+        }
+        func isDigit(_ byte: UInt8) -> Bool {
+            (48...57).contains(byte)
+        }
+        var found: [String] = []
+        var searchStart = data.startIndex
+        while let range = data.range(of: suffix, in: searchStart..<data.endIndex) {
+            searchStart = range.upperBound
+            var cursor = range.lowerBound
+            let hashEnd = cursor
+            while cursor > data.startIndex, isLowerAlnum(data[data.index(before: cursor)]) {
+                cursor = data.index(before: cursor)
+            }
+            let hashCount = data.distance(from: cursor, to: hashEnd)
+            guard hashCount >= 20, cursor > data.startIndex,
+                  data[data.index(before: cursor)] == UInt8(ascii: "-") else { continue }
+            cursor = data.index(before: cursor)
+            let digitsEnd = cursor
+            while cursor > data.startIndex, isDigit(data[data.index(before: cursor)]) {
+                cursor = data.index(before: cursor)
+            }
+            let digitsCount = data.distance(from: cursor, to: digitsEnd)
+            guard (6...16).contains(digitsCount),
+                  let text = String(data: data[cursor..<range.upperBound], encoding: .ascii),
+                  !found.contains(text) else { continue }
+            found.append(text)
+        }
+        return found
+    }
+
+    private static func clientSecrets(in data: Data) -> [String] {
+        let prefix = Data("GOCSPX-".utf8)
+        // Google installed-app OAuth secrets are "GOCSPX-" (7) + 28 base64url chars = 35 bytes.
+        // In Go's packed string table, the next literal follows immediately with no NUL separator,
+        // so slice the canonical 35-byte secret first while still accepting delimiter-terminated
+        // 30..<35 fixtures.
+        let canonicalLength = 35
         func isTokenByte(_ byte: UInt8) -> Bool {
             (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte) || byte == 45 || byte == 95
         }
         var found: [String] = []
         var searchStart = data.startIndex
-        while let range = data.range(of: anchor, in: searchStart..<data.endIndex) {
+        while let range = data.range(of: prefix, in: searchStart..<data.endIndex) {
             searchStart = range.upperBound
-            var start = range.lowerBound
             var end = range.upperBound
-            if anchorIsSuffix {
-                while start > data.startIndex, isTokenByte(data[data.index(before: start)]) {
-                    start = data.index(before: start)
-                }
-            } else {
-                while end < data.endIndex, isTokenByte(data[end]) { end = data.index(after: end) }
+            while end < data.endIndex, isTokenByte(data[end]),
+                  data.distance(from: range.lowerBound, to: end) < 64 {
+                end = data.index(after: end)
             }
-            guard let text = String(data: data[start..<end], encoding: .ascii) else { continue }
-            let valid = anchorIsSuffix
-                ? text.range(of: #"^[0-9]{6,}-[a-z0-9]{20,}\.apps\.googleusercontent\.com$"#, options: .regularExpression) != nil
-                : text.count >= 30 && text.count <= 40
-            if valid, !found.contains(text) { found.append(text) }
+            guard let text = String(data: data[range.lowerBound..<end], encoding: .ascii) else { continue }
+            let candidate: String?
+            if text.count >= canonicalLength {
+                candidate = String(text.prefix(canonicalLength))
+            } else if text.count >= 30 {
+                candidate = text
+            } else {
+                candidate = nil
+            }
+            if let candidate, !found.contains(candidate) { found.append(candidate) }
         }
         return found
     }

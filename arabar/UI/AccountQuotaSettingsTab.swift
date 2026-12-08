@@ -1,14 +1,17 @@
 import SwiftUI
 
 /// Settings page for providers whose limits come straight from the provider's quota API
-/// (Gemini, Kimi, GLM). Shown inside Settings → Providers.
+/// (Google, Moonshot, Z.ai). Shown inside Settings → Providers.
 struct AccountQuotaSettingsPage: View {
     let provider: Provider
     @AppStorage private var enabled: Bool
     @AppStorage private var region: String
-    @AppStorage private var project: String
+    @AppStorage private var cliProject: String
+    @AppStorage private var agyProject: String
     @AppStorage private var revision: Int
     @AppStorage private var geminiSource: String
+    @State private var draftProject = ""
+    @FocusState private var projectFieldFocused: Bool
     @State private var agyLoginFound: Bool?
     @State private var apiKey = ""
     @State private var hasKey = false
@@ -21,9 +24,10 @@ struct AccountQuotaSettingsPage: View {
         let prefix = "quota.\(provider.rawValue)"
         _enabled = AppStorage(wrappedValue: false, "\(prefix).enabled")
         _region = AppStorage(wrappedValue: "global", "\(prefix).region")
-        _project = AppStorage(wrappedValue: "", "\(prefix).project")
+        _cliProject = AppStorage(wrappedValue: "", "\(prefix).project")
+        _agyProject = AppStorage(wrappedValue: "", "\(prefix).agyProject")
         _revision = AppStorage(wrappedValue: 0, "\(prefix).revision")
-        _geminiSource = AppStorage(wrappedValue: GeminiQuotaSource.cli, "\(prefix).source")
+        _geminiSource = AppStorage(wrappedValue: GeminiQuotaSource.antigravity, "\(prefix).source")
     }
 
     private var account: String { "quota.key.\(provider.rawValue)" }
@@ -61,15 +65,30 @@ struct AccountQuotaSettingsPage: View {
         .onAppear {
             hasKey = KeychainStore.has(account: account)
             if provider == .kimi { kimiCLI = KimiCodeCLIAuth.load() }
-            if provider == .gemini { checkAntigravityLogin() }
+            if provider == .gemini {
+                syncDraftProjectFromStorage()
+                checkAntigravityLogin()
+            }
+        }
+        .onDisappear {
+            if provider == .gemini { commitDraftProject() }
         }
         .onChange(of: enabled) { _, value in
             status = ""
-            if value { UserDefaults.standard.set(true, forKey: provider.menuBarVisibilityKey) }
+            if value {
+                if provider == .gemini { commitDraftProject() }
+                UserDefaults.standard.set(true, forKey: provider.menuBarVisibilityKey)
+            }
         }
         .onChange(of: region) { _, _ in status = "" }
-        .onChange(of: project) { _, _ in status = "" }
-        .onChange(of: geminiSource) { _, _ in status = "" }
+        .onChange(of: projectFieldFocused) { _, focused in
+            if !focused, provider == .gemini { commitDraftProject() }
+        }
+        .onChange(of: geminiSource) { oldValue, _ in
+            commitDraftProject(forSource: oldValue)
+            syncDraftProjectFromStorage()
+            status = ""
+        }
     }
 
     // MARK: - Gemini
@@ -78,8 +97,8 @@ struct AccountQuotaSettingsPage: View {
     private var geminiSections: some View {
         Section {
             Picker("Source", selection: $geminiSource) {
-                Text("Gemini CLI").tag(GeminiQuotaSource.cli)
                 Text("Antigravity (agy)").tag(GeminiQuotaSource.antigravity)
+                Text("Gemini CLI").tag(GeminiQuotaSource.cli)
             }
             .pickerStyle(.segmented)
             if geminiSource == GeminiQuotaSource.antigravity {
@@ -91,7 +110,7 @@ struct AccountQuotaSettingsPage: View {
                     Spacer()
                     Button("Recheck") { checkAntigravityLogin() }
                 }
-                Text("Shows the per-model quotas Antigravity uses. arabar reads agy's saved Google sign-in from the Keychain (read-only) and refreshes the access token in memory; agy stays signed in. Token usage and cost are not available: agy does not log them locally.")
+                Text("Shows Antigravity's 5h and weekly quota groups (Gemini and Claude/GPT) via `agy`, with read-only Keychain fallback. agy stays signed in. Token usage and cost are not available: agy does not log them locally.")
                     .font(.caption).foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
@@ -99,8 +118,10 @@ struct AccountQuotaSettingsPage: View {
                     .font(.caption).foregroundColor(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            TextField("Google Cloud project ID (optional)", text: $project)
+            TextField("Google Cloud project ID (optional)", text: $draftProject)
                 .textFieldStyle(.roundedBorder)
+                .focused($projectFieldFocused)
+                .onSubmit { commitDraftProject() }
             Text(geminiSource == GeminiQuotaSource.antigravity
                  ? "Leave empty to use the project agy selected."
                  : "Detected automatically when possible. Gemini API keys are not used by this connection.")
@@ -117,6 +138,24 @@ struct AccountQuotaSettingsPage: View {
         case .some(true):
             let project = AntigravityAuth.projectId().map { " · project \($0)" } ?? ""
             return "Signed in to agy\(project)"
+        }
+    }
+
+    private func syncDraftProjectFromStorage() {
+        draftProject = geminiSource == GeminiQuotaSource.antigravity ? agyProject : cliProject
+    }
+
+    private func commitDraftProject(forSource targetSource: String? = nil) {
+        let trimmed = draftProject.trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = targetSource ?? geminiSource
+        if source == GeminiQuotaSource.antigravity {
+            if agyProject != trimmed {
+                agyProject = trimmed
+                status = ""
+            }
+        } else if cliProject != trimmed {
+            cliProject = trimmed
+            status = ""
         }
     }
 
@@ -224,7 +263,7 @@ struct AccountQuotaSettingsPage: View {
     private var privacyNote: String {
         switch provider {
         case .gemini:
-            return "Credentials go only to Google's authentication and Code Assist services. The Gemini CLI file and the agy Keychain item are never changed."
+            return "Credentials go only to Google's authentication and quota services. Antigravity limits are queried via your installed `agy` CLI (with a read-only Keychain fallback); Gemini CLI's ~/.gemini/oauth_creds.json is never modified."
         case .kimi:
             return "The CLI token and API key go only to Kimi's quota endpoint. Keys stay in the macOS Keychain; the CLI files are never changed."
         default:
@@ -233,6 +272,7 @@ struct AccountQuotaSettingsPage: View {
     }
 
     private func testConnection() {
+        if provider == .gemini { commitDraftProject() }
         let configuration = AccountQuotaConfiguration.load(provider: provider)
         testing = true
         status = ""

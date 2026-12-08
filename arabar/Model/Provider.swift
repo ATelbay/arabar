@@ -13,11 +13,11 @@ enum Provider: String, Codable, CaseIterable {
 
     var displayName: String {
         switch self {
-        case .claude: return "Claude Code"
-        case .codex: return "ChatGPT / Codex"
-        case .gemini: return "Gemini"
-        case .kimi: return "Kimi"
-        case .glm: return "GLM"
+        case .claude: return "Anthropic"
+        case .codex: return "OpenAI"
+        case .gemini: return "Google"
+        case .kimi: return "Moonshot"
+        case .glm: return "Z.ai"
         }
     }
 
@@ -28,6 +28,15 @@ enum Provider: String, Codable, CaseIterable {
         case .gemini: return "sparkles"
         case .kimi: return "moon.fill"
         case .glm: return "square.stack.3d.up.fill"
+        }
+    }
+
+    var logoAssetName: String? {
+        switch self {
+        case .claude: return "AnthropicLogo"
+        case .codex: return "OpenAILogo"
+        case .gemini: return "GoogleLogo"
+        case .kimi, .glm: return nil
         }
     }
 }
